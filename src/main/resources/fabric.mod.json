@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "blizzard",
+  "version": "${version}",
+  "name": "Blizzard",
+  "description": "Серверная вьюга: ветер сдувает игроков, холод наносит урон, факелы тухнут. Клиентам ставить ничего не нужно.",
+  "authors": ["Endychan"],
+  "license": "MIT",
+  "environment": "server",
+  "entrypoints": {
+    "main": ["com.endychan.blizzard.BlizzardMod"]
+  },
+  "depends": {
+    "fabricloader": ">=0.19.0",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
