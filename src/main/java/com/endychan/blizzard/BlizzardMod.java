@@ -241,7 +241,7 @@ public class BlizzardMod implements ModInitializer {
         players.clear();
         drifts.clear();
 
-        bossBar = new ServerBossEvent(title(DURATION_MS), BossEvent.BossBarColor.BLUE, BossEvent.BossBarOverlay.PROGRESS);
+        bossBar = new ServerBossEvent(UUID.randomUUID(), title(DURATION_MS), BossEvent.BossBarColor.BLUE, BossEvent.BossBarOverlay.PROGRESS);
         bossBar.setProgress(1.0f);
         syncBarPlayers();
 
