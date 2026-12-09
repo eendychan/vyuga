@@ -8,19 +8,33 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.BossEvent;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.goal.Goal;
+import net.minecraft.world.entity.ai.goal.MeleeAttackGoal;
+import net.minecraft.world.entity.ai.goal.RangedBowAttackGoal;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CampfireBlock;
@@ -34,17 +48,20 @@ import net.minecraft.world.phys.Vec3;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 /**
  * Серверная вьюга. Ставится ТОЛЬКО на сервер, клиентам ничего ставить не нужно:
- * босс-бар, чат, эффекты и блоки - всё это обычные ванильные пакеты.
+ * босс-бар, чат, эффекты, блоки и мобы - всё это обычные ванильные пакеты.
  */
 public class BlizzardMod implements ModInitializer {
 
@@ -57,71 +74,83 @@ public class BlizzardMod implements ModInitializer {
     /** Сколько длится вьюга (реальное время). */
     static final long DURATION_MS = 5 * 60 * 1000L;
 
-    /** Сила ветра: на сколько блоков за тик сдувает игрока. Идти против ветра можно, но медленно. */
-    static final double WIND_STRENGTH = 0.075;
-
-    /** Раз в сколько тиков холод наносит 1 ед. урона (1.0 = половина сердца). 80 тиков = 4 сек. */
+    // ---- Холод ----
+    /** Раз в сколько тиков холод наносит урон (80 тиков = 4 сек). */
     static final int DAMAGE_INTERVAL_TICKS = 80;
+    /** Урон за раз (1.0 = половина сердца). */
     static final float DAMAGE_AMOUNT = 1.0f;
+    /** Насколько быстро нарастает "замерзание" в тиках за тик (как в рыхлом снеге). */
+    static final int FREEZE_TICKS_PER_TICK = 3;
+    /**
+     * Длительность слепоты в тиках (обновляется постоянно).
+     * 20 и больше = полная ванильная слепота. Меньше = слабее (эффект плавно гаснет).
+     */
+    static final int BLINDNESS_TICKS = 20;
 
-    /** Длительность слепоты в тиках. Меньше 20 = слабее (эффект плавно гаснет). */
-    static final int BLINDNESS_TICKS = 12;
+    // ---- Тепло ----
+    /** Игрок согрет, если уровень света от блоков на нём не меньше этого. Факел даёт 14, фонарь и костёр 15, души - только 10. */
+    static final int WARM_LIGHT_LEVEL = 11;
+    /** Вокруг игрока ищем настоящий (не душевый) источник в этом радиусе. */
+    static final int WARM_SOURCE_RADIUS = 5;
 
     /** Внутреннее ХП источников тепла. За каждую секунду вьюги уходит в среднем 1 ед. */
     static final int TORCH_HP = 60;       // ~1 минута
     static final int LANTERN_HP = 300;    // ~5 минут
     static final int CAMPFIRE_HP = 600;   // ~10 минут (две вьюги)
 
-    /** Снег: попыток поставить снег за тик на каждого игрока и радиус вокруг игрока. */
-    static final int SNOW_ATTEMPTS_PER_TICK = 4;
+    // ---- Снег ----
+    /** Попыток поставить снег за тик на каждого игрока. */
+    static final int SNOW_ATTEMPTS_PER_TICK = 2;
     static final int SNOW_RADIUS = 40;
     /** Шанс, что снег ляжет рядом с уже существующим бугром (так растут большие сугробы). */
     static final float SNOW_DRIFT_CHANCE = 0.6f;
     /** Максимальный перепад высоты между сугробом и соседним столбцом. */
     static final int SNOW_MAX_SLOPE = 3;
+    /** Шанс, что вместо слоя снега появится рыхлый снег, в который проваливаешься. */
+    static final float POWDER_SNOW_CHANCE = 0.03f;
+
+    // ---- Снежные скелеты ----
+    /** Раз в сколько тиков пробуем заспавнить пачку (40 тиков = 2 сек). */
+    static final int SKELETON_INTERVAL_TICKS = 40;
+    /** Максимум снежных скелетов рядом с одним игроком (в радиусе 96 блоков). */
+    static final int SKELETON_CAP_PER_PLAYER = 12;
+    /** Размер пачки, как у ванильных скелетов. */
+    static final int SKELETON_PACK_SIZE = 4;
+    /** Убирать скелетов, когда вьюга кончилась. */
+    static final boolean REMOVE_SKELETONS_AT_END = true;
+    /** Урон и заморозка от попадания снежка по игроку. */
+    static final float SNOWBALL_DAMAGE = 2.0f;
+    static final int SNOWBALL_FREEZE_TICKS = 60;
 
     // ========================================================================
 
     public static final String MOD_ID = "blizzard";
+    private static final String SKELETON_TAG = "blizzard_skeleton";
+    private static final String[] SIDES = {"Севера", "Юга", "Востока", "Запада"};
 
-    /** Сторона, ОТКУДА дует ветер. dx/dz - шаг в сторону источника ветра. */
-    private enum Wind {
-        NORTH("Севера", 0, -1),
-        SOUTH("Юга", 0, 1),
-        EAST("Востока", 1, 0),
-        WEST("Запада", -1, 0);
-
-        final String from;
-        final int dx;
-        final int dz;
-
-        Wind(String from, int dx, int dz) {
-            this.from = from;
-            this.dx = dx;
-            this.dz = dz;
-        }
-
-        double pushX() { return -dx * WIND_STRENGTH; }
-        double pushZ() { return -dz * WIND_STRENGTH; }
-    }
+    /** Блоки профессий: на них снег не ложится. */
+    private static final Set<Block> JOB_BLOCKS = Set.of(
+            Blocks.BLAST_FURNACE, Blocks.SMOKER, Blocks.CARTOGRAPHY_TABLE, Blocks.BREWING_STAND,
+            Blocks.COMPOSTER, Blocks.BARREL, Blocks.FLETCHING_TABLE, Blocks.CAULDRON,
+            Blocks.WATER_CAULDRON, Blocks.LAVA_CAULDRON, Blocks.POWDER_SNOW_CAULDRON,
+            Blocks.LECTERN, Blocks.SMITHING_TABLE, Blocks.STONECUTTER, Blocks.LOOM, Blocks.GRINDSTONE);
 
     private static class PlayerState {
-        boolean exposed;   // на открытом небе
-        boolean walled;    // с наветренной стороны есть стена 3x3
-        boolean cold;      // открыт небу и нет тепла рядом
+        boolean cold;
         int damageTimer;
-        Vec3 lastPos;
     }
 
     private final Random random = new Random();
     private final Map<UUID, PlayerState> players = new HashMap<>();
     private final Map<Long, Integer> heatHp = new HashMap<>();
     private final List<BlockPos> drifts = new ArrayList<>();
+    private final List<Mob> blizzardMobs = new ArrayList<>();
+    private final List<Entity> snowballs = new ArrayList<>();
 
     private MinecraftServer server;
     private ServerBossEvent bossBar;
     private boolean active;
-    private Wind wind;
+    private String windFrom = SIDES[0];
     private long nextStartMs;
     private long endMs;
     private boolean warned3, warned2, warned1;
@@ -161,7 +190,7 @@ public class BlizzardMod implements ModInitializer {
                         .then(Commands.literal("status").executes(ctx -> {
                             long now = System.currentTimeMillis();
                             String text = active
-                                    ? "Вьюга идёт, ветер с " + wind.from + ", до конца " + fmt(endMs - now)
+                                    ? "Вьюга идёт, до конца " + fmt(endMs - now)
                                     : "До следующей вьюги: " + fmt(nextStartMs - now);
                             ctx.getSource().sendSuccess(() -> Component.literal(text), false);
                             return 1;
@@ -234,18 +263,21 @@ public class BlizzardMod implements ModInitializer {
     }
 
     private void startBlizzard() {
-        wind = Wind.values()[random.nextInt(Wind.values().length)];
+        windFrom = SIDES[random.nextInt(SIDES.length)];
         active = true;
         endMs = System.currentTimeMillis() + DURATION_MS;
         tickCounter = 0;
         players.clear();
         drifts.clear();
+        blizzardMobs.clear();
+        snowballs.clear();
 
-        bossBar = new ServerBossEvent(UUID.randomUUID(), title(DURATION_MS), BossEvent.BossBarColor.BLUE, BossEvent.BossBarOverlay.PROGRESS);
+        bossBar = new ServerBossEvent(UUID.randomUUID(), title(DURATION_MS),
+                BossEvent.BossBarColor.BLUE, BossEvent.BossBarOverlay.PROGRESS);
         bossBar.setProgress(1.0f);
         syncBarPlayers();
 
-        broadcast("Вьюга дует с " + wind.from + "! Видимость снижается, факела быстро тухнут, "
+        broadcast("Вьюга дует с " + windFrom + "! Видимость снижается, факела быстро тухнут, "
                 + "а вы получаете урон от холода. Укройтесь в теплом месте!");
     }
 
@@ -256,6 +288,19 @@ public class BlizzardMod implements ModInitializer {
             bossBar.setVisible(false);
             bossBar = null;
         }
+        if (REMOVE_SKELETONS_AT_END) {
+            for (Mob mob : blizzardMobs) {
+                if (!mob.isRemoved()) {
+                    if (mob.level() instanceof ServerLevel level) {
+                        level.sendParticles(ParticleTypes.POOF, mob.getX(), mob.getY() + 1.0, mob.getZ(),
+                                8, 0.3, 0.5, 0.3, 0.02);
+                    }
+                    mob.discard();
+                }
+            }
+        }
+        blizzardMobs.clear();
+        snowballs.clear();
         players.clear();
         drifts.clear();
         broadcast("Вьюга утихла. Можно выдохнуть…");
@@ -277,7 +322,12 @@ public class BlizzardMod implements ModInitializer {
         if (tickCounter % 20 == 0) {
             syncBarPlayers();
             heatTick();
+            blizzardMobs.removeIf(Entity::isRemoved);
         }
+        if (tickCounter % SKELETON_INTERVAL_TICKS == 0) {
+            spawnSkeletons();
+        }
+        snowballTick();
 
         for (ServerPlayer p : new ArrayList<>(server.getPlayerList().getPlayers())) {
             handlePlayer(p);
@@ -296,85 +346,42 @@ public class BlizzardMod implements ModInitializer {
 
         PlayerState st = players.computeIfAbsent(p.getUUID(), k -> new PlayerState());
 
-        // снег падает вокруг любого игрока (в том числе творческого)
+        // снег падает вокруг любого игрока
         snowAround(level, p);
 
         if (p.isCreative()) {
-            st.lastPos = p.position();
+            st.cold = false;
             return;
         }
 
-        int phase = tickCounter + p.getId();
-        if (phase % 5 == 0) {
-            st.exposed = isOpenToSky(level, BlockPos.containing(p.getEyePosition()).getX(),
-                    BlockPos.containing(p.getEyePosition()).getY(),
-                    BlockPos.containing(p.getEyePosition()).getZ());
-            st.walled = st.exposed && hasWall(level, p.blockPosition());
-        }
-        if (phase % 10 == 0) {
-            st.cold = st.exposed && !nearHeat(level, p.blockPosition());
+        // холод действует ВЕЗДЕ (и в домах, и в шахтах), спасает только тепло от света
+        if ((tickCounter + p.getId()) % 10 == 0) {
+            st.cold = !isWarm(level, p.blockPosition());
         }
 
-        // 1) ветер
-        if (st.exposed && !st.walled && canBePushed(p)) {
-            double dy = st.lastPos == null ? 0 : p.getY() - st.lastPos.y;
-            // повторяем ванильную гравитацию, чтобы прыжки и падение не ломались
-            double vy = p.onGround() ? 0 : (dy - 0.08) * 0.98;
-            p.connection.send(new ClientboundSetEntityMotionPacket(p.getId(),
-                    new Vec3(wind.pushX(), vy, wind.pushZ())));
-        }
-        st.lastPos = p.position();
-
-        // 2) холод: слабая слепота + урон
         if (st.cold) {
+            // нарастающее замерзание, как в рыхлом снеге: синий экран и замедление
+            int cap = p.getTicksRequiredToFreeze() - 1;
+            p.setTicksFrozen(Math.min(cap, p.getTicksFrozen() + FREEZE_TICKS_PER_TICK));
+
             if ((tickCounter & 1) == 0) {
                 p.addEffect(new MobEffectInstance(MobEffects.BLINDNESS, BLINDNESS_TICKS, 0, true, false, false));
             }
             if (++st.damageTimer >= DAMAGE_INTERVAL_TICKS) {
                 st.damageTimer = 0;
-                p.hurtServer(level, level.damageSources().freeze(), DAMAGE_AMOUNT);
+                // кожаная броня защищает от замерзания, как в ванили
+                if (p.canFreeze()) {
+                    p.hurtServer(level, level.damageSources().freeze(), DAMAGE_AMOUNT);
+                }
             }
         } else {
             st.damageTimer = 0;
         }
     }
 
-    private static boolean canBePushed(ServerPlayer p) {
-        return !p.isPassenger() && !p.isFallFlying() && !p.isInWater() && !p.isInLava()
-                && !p.onClimbable() && !p.isSleeping();
-    }
-
-    /** Над точкой нет ни одного блока, который мешает движению (то есть небо открыто). */
-    private static boolean isOpenToSky(ServerLevel level, int x, int y, int z) {
-        if (!level.hasChunk(x >> 4, z >> 4)) {
-            return false;
-        }
-        return y >= level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z);
-    }
-
-    /** Стена 3 в ширину и 3 в высоту с наветренной стороны (на расстоянии 1-3 блоков). */
-    private boolean hasWall(ServerLevel level, BlockPos feet) {
-        for (int k = 1; k <= 3; k++) {
-            boolean all = true;
-            for (int lat = -1; lat <= 1 && all; lat++) {
-                for (int h = 0; h <= 2 && all; h++) {
-                    int ox = wind.dx * k + (wind.dx == 0 ? lat : 0);
-                    int oz = wind.dz * k + (wind.dz == 0 ? lat : 0);
-                    BlockPos pos = feet.offset(ox, h, oz);
-                    if (level.getBlockState(pos).getCollisionShape(level, pos).isEmpty()) {
-                        all = false;
-                    }
-                }
-            }
-            if (all) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     // ============================== ТЕПЛО ===================================
 
+    /** Живой источник тепла и его максимальное ХП. Души-версии сюда НЕ входят. */
     private static int heatMaxHp(BlockState state) {
         if (state.is(Blocks.TORCH) || state.is(Blocks.WALL_TORCH)) {
             return TORCH_HP;
@@ -388,12 +395,20 @@ public class BlizzardMod implements ModInitializer {
         return 0;
     }
 
-    private boolean nearHeat(ServerLevel level, BlockPos center) {
+    /**
+     * Тепло идёт от света: на игроке должен быть достаточный свет от блоков,
+     * И рядом должен стоять настоящий факел/фонарь/костёр (а не душевый и не светокамень).
+     */
+    private boolean isWarm(ServerLevel level, BlockPos feet) {
+        if (level.getBrightness(LightLayer.BLOCK, feet) < WARM_LIGHT_LEVEL) {
+            return false;
+        }
         BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
-        for (int dx = -2; dx <= 2; dx++) {
-            for (int dz = -2; dz <= 2; dz++) {
-                for (int dy = -1; dy <= 2; dy++) {
-                    m.set(center.getX() + dx, center.getY() + dy, center.getZ() + dz);
+        int r = WARM_SOURCE_RADIUS;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                for (int dy = -2; dy <= 3; dy++) {
+                    m.set(feet.getX() + dx, feet.getY() + dy, feet.getZ() + dz);
                     if (heatMaxHp(level.getBlockState(m)) > 0) {
                         return true;
                     }
@@ -403,7 +418,7 @@ public class BlizzardMod implements ModInitializer {
         return false;
     }
 
-    /** Раз в секунду: источники тепла рядом с игроками теряют ХП. */
+    /** Раз в секунду: источники тепла рядом с игроками теряют ХП (везде, не только под небом). */
     private void heatTick() {
         Set<Long> seen = new HashSet<>();
         ServerLevel overworld = server.overworld();
@@ -433,10 +448,6 @@ public class BlizzardMod implements ModInitializer {
                         BlockPos pos = m.immutable();
                         long key = pos.asLong();
                         if (!seen.add(key)) {
-                            continue;
-                        }
-                        // ветер задувает только то, что стоит под открытым небом
-                        if (!isOpenToSky(overworld, pos.getX(), pos.getY() + 1, pos.getZ())) {
                             continue;
                         }
                         if (isCooking(overworld, pos, state)) {
@@ -502,6 +513,14 @@ public class BlizzardMod implements ModInitializer {
 
     // ============================== СНЕГ ====================================
 
+    /** На каких блоках снег лежать не должен: листва, тропинки, грядки, блоки профессий. */
+    private static boolean isForbiddenBase(BlockState state) {
+        return state.is(BlockTags.LEAVES)
+                || state.is(Blocks.DIRT_PATH)
+                || state.is(Blocks.FARMLAND)
+                || JOB_BLOCKS.contains(state.getBlock());
+    }
+
     private void snowAround(ServerLevel level, ServerPlayer p) {
         for (int i = 0; i < SNOW_ATTEMPTS_PER_TICK; i++) {
             boolean fromDrift = !drifts.isEmpty() && random.nextFloat() < SNOW_DRIFT_CHANCE;
@@ -526,7 +545,7 @@ public class BlizzardMod implements ModInitializer {
         }
     }
 
-    /** Добавляет один слой снега в столбце. Возвращает позицию или null, если не вышло. */
+    /** Добавляет один слой снега (или редко - рыхлый снег) в столбце. Возвращает позицию или null. */
     private BlockPos addSnow(ServerLevel level, int x, int z) {
         if (!level.hasChunk(x >> 4, z >> 4)
                 || !level.hasChunk((x + 1) >> 4, z >> 4) || !level.hasChunk((x - 1) >> 4, z >> 4)
@@ -554,6 +573,7 @@ public class BlizzardMod implements ModInitializer {
         if (!cur.is(Blocks.SNOW) && belowState.is(Blocks.SNOW)) {
             pos = below;
             cur = belowState;
+            belowState = level.getBlockState(pos.below());
         }
 
         BlockState result;
@@ -566,14 +586,228 @@ public class BlizzardMod implements ModInitializer {
             if (!(cur.isAir() || cur.canBeReplaced()) || !level.getFluidState(pos).isEmpty()) {
                 return null;
             }
-            BlockState snow = Blocks.SNOW.defaultBlockState();
-            if (!snow.canSurvive(level, pos)) {
+            if (isForbiddenBase(belowState)) {
                 return null;
             }
-            result = snow;
+            if (random.nextFloat() < POWDER_SNOW_CHANCE) {
+                result = Blocks.POWDER_SNOW.defaultBlockState();
+            } else {
+                BlockState snow = Blocks.SNOW.defaultBlockState();
+                if (!snow.canSurvive(level, pos)) {
+                    return null;
+                }
+                result = snow;
+            }
         }
         level.setBlockAndUpdate(pos, Block.pushEntitiesUp(cur, result, level, pos));
         return pos;
+    }
+
+    // ============================== СНЕЖНЫЕ СКЕЛЕТЫ =========================
+
+    private void spawnSkeletons() {
+        ServerLevel level = server.overworld();
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            if (!p.level().dimension().equals(Level.OVERWORLD) || !p.isAlive() || p.isSpectator()) {
+                continue;
+            }
+            int near = 0;
+            for (Mob mob : blizzardMobs) {
+                if (mob.distanceToSqr(p) < 96.0 * 96.0) {
+                    near++;
+                }
+            }
+            int room = SKELETON_CAP_PER_PLAYER - near;
+            if (room <= 0) {
+                continue;
+            }
+
+            BlockPos center = findSpawnSpotAround(level, p);
+            if (center == null) {
+                continue;
+            }
+            int count = Math.min(SKELETON_PACK_SIZE, room);
+            for (int i = 0; i < count; i++) {
+                BlockPos pos = i == 0 ? center : findStandable(level,
+                        center.getX() + random.nextInt(7) - 3, center.getY() + 2,
+                        center.getZ() + random.nextInt(7) - 3);
+                if (pos == null) {
+                    continue;
+                }
+                spawnOneSkeleton(level, pos);
+            }
+        }
+    }
+
+    private BlockPos findSpawnSpotAround(ServerLevel level, ServerPlayer p) {
+        for (int attempt = 0; attempt < 10; attempt++) {
+            double angle = random.nextDouble() * Math.PI * 2;
+            double dist = 24 + random.nextDouble() * 16;
+            int x = (int) Math.floor(p.getX() + Math.cos(angle) * dist);
+            int z = (int) Math.floor(p.getZ() + Math.sin(angle) * dist);
+            int y = p.getBlockY() + random.nextInt(13) - 6;
+            BlockPos pos = findStandable(level, x, y, z);
+            if (pos != null) {
+                return pos;
+            }
+        }
+        return null;
+    }
+
+    /** Ищет ровное место для моба: идём вниз от y до 6 блоков. */
+    private BlockPos findStandable(ServerLevel level, int x, int y, int z) {
+        if (!level.hasChunk(x >> 4, z >> 4)) {
+            return null;
+        }
+        for (int dy = 0; dy <= 6; dy++) {
+            BlockPos feet = new BlockPos(x, y - dy, z);
+            BlockPos floor = feet.below();
+            BlockPos head = feet.above();
+            if (!level.getBlockState(floor).isFaceSturdy(level, floor, Direction.UP)) {
+                continue;
+            }
+            if (!level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()
+                    || !level.getBlockState(head).getCollisionShape(level, head).isEmpty()
+                    || !level.getFluidState(feet).isEmpty()) {
+                continue;
+            }
+            if (level.getNearestPlayer(feet.getX() + 0.5, feet.getY(), feet.getZ() + 0.5, 20.0, false) != null) {
+                return null;
+            }
+            return feet;
+        }
+        return null;
+    }
+
+    private void spawnOneSkeleton(ServerLevel level, BlockPos pos) {
+        var skeleton = EntityType.SKELETON.spawn(level, pos, EntitySpawnReason.EVENT);
+        if (skeleton == null) {
+            return;
+        }
+        skeleton.addTag(SKELETON_TAG);
+        // тыквенная маска: заодно скелет не горит на солнце
+        skeleton.setItemSlot(EquipmentSlot.HEAD, new ItemStack(Items.CARVED_PUMPKIN));
+        skeleton.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.SNOWBALL, 16));
+        skeleton.setDropChance(EquipmentSlot.HEAD, 0.0f);
+        skeleton.setDropChance(EquipmentSlot.MAINHAND, 0.0f);
+        skeleton.setCanPickUpLoot(false);
+        // убираем стрельбу из лука и ближний бой, ставим свою стрельбу снежками
+        skeleton.goalSelector.removeAllGoals(g -> g instanceof RangedBowAttackGoal<?> || g instanceof MeleeAttackGoal);
+        skeleton.goalSelector.addGoal(2, new SnowballAttackGoal(skeleton, snowballs::add));
+        blizzardMobs.add(skeleton);
+    }
+
+    /** Стрельба снежками вместо стрел. */
+    private static class SnowballAttackGoal extends Goal {
+        private final Mob mob;
+        private final Consumer<Entity> tracker;
+        private int cooldown = 20;
+
+        SnowballAttackGoal(Mob mob, Consumer<Entity> tracker) {
+            this.mob = mob;
+            this.tracker = tracker;
+            setFlags(EnumSet.of(Goal.Flag.MOVE, Goal.Flag.LOOK));
+        }
+
+        @Override
+        public boolean canUse() {
+            LivingEntity target = mob.getTarget();
+            return target != null && target.isAlive();
+        }
+
+        @Override
+        public boolean canContinueToUse() {
+            return canUse();
+        }
+
+        @Override
+        public void start() {
+            mob.setAggressive(true);
+        }
+
+        @Override
+        public void stop() {
+            mob.setAggressive(false);
+            mob.getNavigation().stop();
+            cooldown = 20;
+        }
+
+        public boolean requiresUpdateEveryTick() {
+            return true;
+        }
+
+        @Override
+        public void tick() {
+            LivingEntity target = mob.getTarget();
+            if (target == null || !(mob.level() instanceof ServerLevel level)) {
+                return;
+            }
+            double distSq = mob.distanceToSqr(target);
+            boolean sees = mob.getSensing().hasLineOfSight(target);
+            mob.getLookControl().setLookAt(target, 30.0f, 30.0f);
+
+            if (!sees || distSq > 12.0 * 12.0) {
+                mob.getNavigation().moveTo(target, 1.0);
+            } else {
+                mob.getNavigation().stop();
+            }
+
+            if (--cooldown <= 0 && sees && distSq <= 20.0 * 20.0) {
+                throwSnowball(level, target);
+                cooldown = 30 + mob.getRandom().nextInt(20);
+            }
+        }
+
+        private void throwSnowball(ServerLevel level, LivingEntity target) {
+            var ball = EntityType.SNOWBALL.create(level, EntitySpawnReason.EVENT);
+            if (ball == null) {
+                return;
+            }
+            ball.setOwner(mob);
+            ball.setItem(new ItemStack(Items.SNOWBALL));
+            ball.setPos(mob.getX(), mob.getEyeY() - 0.1, mob.getZ());
+            double dx = target.getX() - mob.getX();
+            double dy = target.getEyeY() - ball.getY();
+            double dz = target.getZ() - mob.getZ();
+            double h = Math.sqrt(dx * dx + dz * dz);
+            ball.shoot(dx, dy + h * 0.2, dz, 1.4f, 4.0f);
+            level.addFreshEntity(ball);
+            tracker.accept(ball);
+            level.playSound(null, mob.getX(), mob.getY(), mob.getZ(),
+                    SoundEvents.SNOWBALL_THROW, SoundSource.HOSTILE, 1.0f, 0.6f);
+            mob.swing(InteractionHand.MAIN_HAND);
+        }
+    }
+
+    /** Ванильный снежок по игроку урона не наносит, поэтому попадание ловим сами. */
+    private void snowballTick() {
+        if (snowballs.isEmpty()) {
+            return;
+        }
+        Iterator<Entity> it = snowballs.iterator();
+        while (it.hasNext()) {
+            Entity ball = it.next();
+            if (!ball.isRemoved()) {
+                continue;
+            }
+            it.remove();
+            if (!(ball.level() instanceof ServerLevel level)) {
+                continue;
+            }
+            Vec3 from = ball.position();
+            Vec3 to = from.add(ball.getDeltaMovement());
+            for (ServerPlayer p : level.players()) {
+                if (!p.isAlive() || p.isSpectator() || p.isCreative()) {
+                    continue;
+                }
+                var box = p.getBoundingBox().inflate(0.4);
+                if (box.contains(from) || box.clip(from, to).isPresent()) {
+                    p.hurtServer(level, level.damageSources().freeze(), SNOWBALL_DAMAGE);
+                    p.setTicksFrozen(p.getTicksFrozen() + SNOWBALL_FREEZE_TICKS);
+                    break;
+                }
+            }
+        }
     }
 
     // ============================== ЧАТ И БОСС-БАР ==========================
