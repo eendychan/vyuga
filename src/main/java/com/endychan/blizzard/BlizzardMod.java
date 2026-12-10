@@ -28,6 +28,7 @@ import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
@@ -261,7 +262,7 @@ public class BlizzardMod implements ModInitializer {
     // ============================== РАСПИСАНИЕ ==============================
 
     private long timeOfDay() {
-        return server.overworld().getDayTime() % 24000L;
+        return server.overworld().getDefaultClockTime() % 24000L;
     }
 
     private long remainingTicks(long tod) {
@@ -361,7 +362,7 @@ public class BlizzardMod implements ModInitializer {
         }
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             removeInfiniteBlindness(p);
-            p.displayClientMessage(Component.empty(), true);
+            p.sendSystemMessage(Component.empty(), true);
         }
         blizzardMobs.clear();
         snowballs.clear();
@@ -458,7 +459,6 @@ public class BlizzardMod implements ModInitializer {
         st.hold = Math.min(HOLD_CAP_TICKS, st.hold + fuel.holdTicks);
 
         fuelEffects(level, p, fuel);
-        p.swing(hand, true);
 
         // перегрев: загораемся один раз, когда шкала только что заполнилась
         if (before < max && st.warmth >= max) {
@@ -613,7 +613,7 @@ public class BlizzardMod implements ModInitializer {
         MutableComponent bar = Component.literal(symbol + " ").withStyle(color);
         bar.append(Component.literal("|".repeat(w)).withStyle(color));
         bar.append(Component.literal("|".repeat(max - w)).withStyle(ChatFormatting.DARK_GRAY));
-        p.displayClientMessage(bar, true);
+        p.sendSystemMessage(bar, true);
     }
 
     // ============================== СНЕЖНЫЕ СКЕЛЕТЫ =========================
@@ -693,7 +693,7 @@ public class BlizzardMod implements ModInitializer {
     }
 
     private void spawnOneSkeleton(ServerLevel level, BlockPos pos) {
-        var skeleton = EntityType.SKELETON.spawn(level, pos, EntitySpawnReason.EVENT);
+        var skeleton = EntityTypes.SKELETON.spawn(level, pos, EntitySpawnReason.EVENT);
         if (skeleton == null) {
             return;
         }
@@ -772,7 +772,7 @@ public class BlizzardMod implements ModInitializer {
         }
 
         private void throwSnowball(ServerLevel level, LivingEntity target) {
-            var ball = EntityType.SNOWBALL.create(level, EntitySpawnReason.EVENT);
+            var ball = EntityTypes.SNOWBALL.create(level, EntitySpawnReason.EVENT);
             if (ball == null) {
                 return;
             }
@@ -788,7 +788,6 @@ public class BlizzardMod implements ModInitializer {
             tracker.accept(ball);
             level.playSound(null, mob.getX(), mob.getY(), mob.getZ(),
                     SoundEvents.SNOWBALL_THROW, SoundSource.HOSTILE, 1.0f, 0.6f);
-            mob.swing(InteractionHand.MAIN_HAND);
         }
     }
 
