@@ -33,6 +33,7 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.goal.Goal;
+import net.minecraft.world.entity.ai.goal.GoalSelector;
 import net.minecraft.world.entity.ai.goal.MeleeAttackGoal;
 import net.minecraft.world.entity.ai.goal.RangedBowAttackGoal;
 import net.minecraft.world.item.Item;
@@ -41,6 +42,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -692,6 +694,17 @@ public class BlizzardMod implements ModInitializer {
         return null;
     }
 
+    /** Поле goalSelector в Mob защищённое, поэтому достаём его через рефлексию. */
+    private static GoalSelector goalSelectorOf(Mob mob) {
+        try {
+            Field field = Mob.class.getDeclaredField("goalSelector");
+            field.setAccessible(true);
+            return (GoalSelector) field.get(mob);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Не удалось получить goalSelector", e);
+        }
+    }
+
     private void spawnOneSkeleton(ServerLevel level, BlockPos pos) {
         var skeleton = EntityTypes.SKELETON.spawn(level, pos, EntitySpawnReason.EVENT);
         if (skeleton == null) {
@@ -705,8 +718,9 @@ public class BlizzardMod implements ModInitializer {
         skeleton.setDropChance(EquipmentSlot.MAINHAND, 0.0f);
         skeleton.setCanPickUpLoot(false);
         // убираем стрельбу из лука и ближний бой, ставим свою стрельбу снежками
-        skeleton.goalSelector.removeAllGoals(g -> g instanceof RangedBowAttackGoal<?> || g instanceof MeleeAttackGoal);
-        skeleton.goalSelector.addGoal(2, new SnowballAttackGoal(skeleton, snowballs::add));
+        GoalSelector goals = goalSelectorOf(skeleton);
+        goals.removeAllGoals(g -> g instanceof RangedBowAttackGoal<?> || g instanceof MeleeAttackGoal);
+        goals.addGoal(2, new SnowballAttackGoal(skeleton, snowballs::add));
         blizzardMobs.add(skeleton);
     }
 
