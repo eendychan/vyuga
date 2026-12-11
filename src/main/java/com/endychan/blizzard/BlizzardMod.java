@@ -7,10 +7,13 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.UseItemCallback;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
@@ -39,17 +42,26 @@ import net.minecraft.world.entity.ai.goal.RangedBowAttackGoal;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.ResolvableProfile;
+import net.minecraft.world.item.trading.ItemCost;
+import net.minecraft.world.item.trading.MerchantOffer;
+import net.minecraft.world.item.trading.MerchantOffers;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
 import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -61,11 +73,12 @@ public class BlizzardMod implements ModInitializer {
 
     // ======================= НАСТРОЙКИ (можно менять) =======================
 
-    // ---- Когда идёт вьюга (время суток в тиках: 13000 - начало ночи, 23000 - рассвет) ----
-    static final long NIGHT_START = 13000L;
-    static final long NIGHT_END = 23000L;
-    /** Сколько длится вьюга, запущенная командой /blizzard start (для теста). 6000 тиков = 5 минут. */
-    static final long FORCED_DURATION_TICKS = 6000L;
+    // ---- Когда идёт вьюга ----
+    /** Пауза между вьюгами: случайная, от и до (в реальных минутах, считается с конца прошлой вьюги). */
+    static final double MIN_DELAY_MINUTES = 20;
+    static final double MAX_DELAY_MINUTES = 40;
+    /** Сколько длится вьюга. 6000 тиков = 5 минут. */
+    static final long DURATION_TICKS = 6000L;
 
     // ---- Шкала тепла ----
     static final int BASE_MAX = 20;          // длина шкалы без брони
@@ -111,6 +124,20 @@ public class BlizzardMod implements ModInitializer {
     static final int LEATHER_FLOOR = 3;
     /** Пока броня удерживает шкалу, раз в столько тиков каждая часть теряет 1 прочность (600 = 30 сек, ~3 ночи). */
     static final int LEATHER_WEAR_INTERVAL_TICKS = 600;
+
+    // ---- Таёжный Торговец ----
+    /** Шанс, что за одну вьюгу появится торговец (очень редко). */
+    static final double TRADER_CHANCE_PER_BLIZZARD = 0.10;
+    /** Сколько слотов с товарами у торговца. */
+    static final int TRADER_SLOTS = 5;
+    /** Шанс появления КАЖДОГО бесполезного предмета в его ассортименте. */
+    static final double JUNK_CHANCE = 0.70;
+    /** Цены в изумрудах. */
+    static final int PRICE_EGG = 10;
+    static final int PRICE_SAPLING = 4;
+    static final int PRICE_FLOWER = 2;
+    static final int PRICE_JUNK = 1;
+    static final int PRICE_HEAD = 5;
 
     // ---- Снежные скелеты ----
     static final int SKELETON_INTERVAL_TICKS = 40;
@@ -182,17 +209,23 @@ public class BlizzardMod implements ModInitializer {
     private MinecraftServer server;
     private ServerBossEvent bossBar;
     private boolean active;
-    private boolean forced;
-    private boolean nightDone;
     private boolean warned3, warned2, warned1;
+    private long nextStartMs;
     private long totalTicks;
-    private long forcedEndTick;
+    private long endTick;
+    private Mob trader;
+    private boolean traderPlanned;
+    private boolean traderSpawned;
+    private int traderTick;
     private long globalTick;
     private int tickCounter;
 
     @Override
     public void onInitialize() {
-        ServerLifecycleEvents.SERVER_STARTED.register(s -> server = s);
+        ServerLifecycleEvents.SERVER_STARTED.register(s -> {
+            server = s;
+            loadOrSchedule();
+        });
         ServerLifecycleEvents.SERVER_STOPPING.register(s -> {
             if (bossBar != null) {
                 bossBar.removeAllPlayers();
@@ -236,7 +269,7 @@ public class BlizzardMod implements ModInitializer {
                                 ctx.getSource().sendFailure(Component.literal("Вьюга уже идёт."));
                                 return 0;
                             }
-                            startBlizzard(true, FORCED_DURATION_TICKS);
+                            startBlizzard(DURATION_TICKS);
                             return 1;
                         }))
                         .then(Commands.literal("stop").executes(ctx -> {
@@ -248,14 +281,9 @@ public class BlizzardMod implements ModInitializer {
                             return 1;
                         }))
                         .then(Commands.literal("status").executes(ctx -> {
-                            long tod = timeOfDay();
-                            String text;
-                            if (active) {
-                                text = "Вьюга идёт, до конца " + fmtTicks(remainingTicks(tod));
-                            } else {
-                                long until = tod < NIGHT_START ? NIGHT_START - tod : 24000L - tod + NIGHT_START;
-                                text = "До начала следующей вьюги: " + fmtTicks(until);
-                            }
+                            String text = active
+                                    ? "Вьюга идёт, до конца " + fmtTicks(remainingTicks())
+                                    : "До следующей вьюги: " + fmtTicks((nextStartMs - System.currentTimeMillis()) / 50);
                             ctx.getSource().sendSuccess(() -> Component.literal(text), false);
                             return 1;
                         }))));
@@ -263,12 +291,39 @@ public class BlizzardMod implements ModInitializer {
 
     // ============================== РАСПИСАНИЕ ==============================
 
-    private long timeOfDay() {
-        return server.overworld().getDefaultClockTime() % 24000L;
+    private Path stateFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("blizzard-next-start.txt");
     }
 
-    private long remainingTicks(long tod) {
-        return forced ? forcedEndTick - globalTick : NIGHT_END - tod;
+    private void loadOrSchedule() {
+        try {
+            Path f = stateFile();
+            if (Files.exists(f)) {
+                long saved = Long.parseLong(Files.readString(f).trim());
+                if (saved > System.currentTimeMillis()) {
+                    nextStartMs = saved;
+                    warned1 = warned2 = warned3 = false;
+                    return;
+                }
+            }
+        } catch (Exception ignored) {
+            // сломанный файл - просто назначим новое время
+        }
+        scheduleNext();
+    }
+
+    private void scheduleNext() {
+        double minutes = MIN_DELAY_MINUTES + random.nextDouble() * (MAX_DELAY_MINUTES - MIN_DELAY_MINUTES);
+        nextStartMs = System.currentTimeMillis() + (long) (minutes * 60_000L);
+        warned1 = warned2 = warned3 = false;
+        try {
+            Files.writeString(stateFile(), Long.toString(nextStartMs));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private long remainingTicks() {
+        return endTick - globalTick;
     }
 
     private void onTick(MinecraftServer s) {
@@ -276,59 +331,50 @@ public class BlizzardMod implements ModInitializer {
             return;
         }
         globalTick++;
-        long tod = timeOfDay();
         if (!active) {
-            idleTick(tod);
+            idleTick(System.currentTimeMillis());
         } else {
-            activeTick(tod);
+            activeTick();
         }
     }
 
-    private void idleTick(long tod) {
-        if (tod < 9400) {
-            warned1 = warned2 = warned3 = false;
-        }
-        if (tod < 12000) {
-            nightDone = false;
-        }
-
-        // ночь: вьюга стартует сама каждую ночь
-        if (tod >= NIGHT_START && tod < NIGHT_END) {
-            if (!nightDone) {
-                startBlizzard(false, NIGHT_END - tod);
-            }
+    private void idleTick(long now) {
+        long left = nextStartMs - now;
+        if (left <= 0) {
+            startBlizzard(DURATION_TICKS);
             return;
         }
-
-        // предупреждения за 3, 2 и 1 минуту (3600 / 2400 / 1200 тиков до начала ночи)
-        if (tod < NIGHT_START) {
-            if (tod >= NIGHT_START - 1200 && !warned1) {
-                warned1 = warned2 = warned3 = true;
-                broadcast("Холодный ветер уже пробирает до костей. Вьюга прибудет через 1 минуту! "
-                        + "Достаньте уголь, огненный порошок или порох.");
-            } else if (tod >= NIGHT_START - 2400 && !warned2) {
-                warned2 = warned3 = true;
-                broadcast("Температура падает! Вьюга начнётся через 2 минуты... "
-                        + "Оденьтесь потеплее: кожаная броня замедляет остывание.");
-            } else if (tod >= NIGHT_START - 3600 && !warned3) {
-                warned3 = true;
-                broadcast("До начала вьюги осталось 3 минуты. Снег уже кружится в воздухе… "
-                        + "Запаситесь углём, огненным порошком и порохом!");
-            }
+        // предупреждения за 3, 2 и 1 минуту
+        if (left <= 60_000 && !warned1) {
+            warned1 = warned2 = warned3 = true;
+            broadcast("Холодный ветер уже пробирает до костей. Вьюга прибудет через 1 минуту! "
+                    + "Достаньте уголь, огненный порошок или порох.");
+        } else if (left <= 120_000 && !warned2) {
+            warned2 = warned3 = true;
+            broadcast("Температура падает! Вьюга начнётся через 2 минуты... "
+                    + "Оденьтесь потеплее: кожаная броня замедляет остывание.");
+        } else if (left <= 180_000 && !warned3) {
+            warned3 = true;
+            broadcast("До начала вьюги осталось 3 минуты. Снег уже кружится в воздухе… "
+                    + "Запаситесь углём, огненным порошком и порохом!");
         }
     }
 
-    private void startBlizzard(boolean isForced, long remaining) {
+    private void startBlizzard(long remaining) {
         active = true;
-        forced = isForced;
-        nightDone = true;
         totalTicks = Math.max(1, remaining);
-        forcedEndTick = globalTick + remaining;
+        endTick = globalTick + remaining;
         tickCounter = 0;
         players.clear();
         blasts.clear();
         blizzardMobs.clear();
         snowballs.clear();
+
+        // Таёжный Торговец: редко, один раз за вьюгу, в случайный момент
+        trader = null;
+        traderSpawned = false;
+        traderPlanned = random.nextDouble() < TRADER_CHANCE_PER_BLIZZARD;
+        traderTick = (int) (totalTicks * 0.2) + random.nextInt((int) (totalTicks * 0.5));
 
         bossBar = new ServerBossEvent(UUID.randomUUID(), title(remaining),
                 BossEvent.BossBarColor.BLUE, BossEvent.BossBarOverlay.PROGRESS);
@@ -362,6 +408,15 @@ public class BlizzardMod implements ModInitializer {
                 }
             }
         }
+        // торговец уходит вместе с вьюгой, а привязанный к нему моб остаётся
+        if (trader != null && !trader.isRemoved()) {
+            if (trader.level() instanceof ServerLevel level) {
+                level.sendParticles(ParticleTypes.POOF, trader.getX(), trader.getY() + 1.0, trader.getZ(),
+                        15, 0.4, 0.6, 0.4, 0.03);
+            }
+            trader.discard();
+        }
+        trader = null;
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             removeInfiniteBlindness(p);
             p.sendSystemMessage(Component.empty(), true);
@@ -372,12 +427,12 @@ public class BlizzardMod implements ModInitializer {
         blasts.clear();
         runCommand("weather clear");
         broadcast("Вьюга утихла. Можно выдохнуть…");
+        scheduleNext();
     }
 
-    private void activeTick(long tod) {
-        long remaining = remainingTicks(tod);
-        // natural: ночь кончилась (рассвет) или её проспали
-        if (remaining <= 0 || (!forced && tod < 12000)) {
+    private void activeTick() {
+        long remaining = remainingTicks();
+        if (remaining <= 0) {
             endBlizzard();
             return;
         }
@@ -390,9 +445,22 @@ public class BlizzardMod implements ModInitializer {
         if (tickCounter % 20 == 0) {
             syncBarPlayers();
             blizzardMobs.removeIf(Entity::isRemoved);
+            // ванильный торговец ночью пьёт зелье невидимости - не даём ему пропасть
+            if (trader != null && !trader.isRemoved()) {
+                trader.removeEffect(MobEffects.INVISIBILITY);
+            }
         }
         if (tickCounter % SKELETON_INTERVAL_TICKS == 0) {
-            spawnSkeletons();
+            // торговец появляется ВМЕСТО пачки скелетов
+            if (traderPlanned && !traderSpawned && tickCounter >= traderTick) {
+                if (spawnTrader()) {
+                    traderSpawned = true;
+                } else {
+                    spawnSkeletons();
+                }
+            } else {
+                spawnSkeletons();
+            }
         }
         snowballTick();
         blastTick();
@@ -618,6 +686,186 @@ public class BlizzardMod implements ModInitializer {
         p.sendSystemMessage(bar, true);
     }
 
+    // ============================== ТАЁЖНЫЙ ТОРГОВЕЦ ========================
+
+    /** Яйца спавна берём только у этих мирных и нейтральных мобов (враждебные не продаются). */
+    private static final List<String> PEACEFUL_MOBS = List.of(
+            "allay", "armadillo", "axolotl", "bat", "bee", "camel", "cat", "chicken", "cod", "cow",
+            "dolphin", "donkey", "fox", "frog", "glow_squid", "goat", "horse", "llama", "mooshroom",
+            "mule", "ocelot", "panda", "parrot", "pig", "polar_bear", "pufferfish", "rabbit", "salmon",
+            "sheep", "sniffer", "squid", "strider", "tadpole", "trader_llama", "tropical_fish", "turtle",
+            "villager", "wandering_trader", "wolf", "copper_golem", "happy_ghast", "nautilus");
+
+    private static final List<String> FLOWERS = List.of(
+            "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "red_tulip", "orange_tulip",
+            "white_tulip", "pink_tulip", "oxeye_daisy", "cornflower", "lily_of_the_valley", "torchflower",
+            "open_eyeblossom", "closed_eyeblossom", "wither_rose", "sunflower", "lilac", "rose_bush",
+            "peony", "pitcher_plant", "pink_petals", "wildflowers", "spore_blossom", "cactus_flower");
+
+    private record Wares(ItemStack stack, int price) {
+    }
+
+    private static Map<String, Item> vanillaItems;
+
+    /** Все предметы ваниллы по названию (например "oak_sapling"). Строится один раз. */
+    private static Map<String, Item> vanillaItems() {
+        if (vanillaItems == null) {
+            Map<String, Item> map = new HashMap<>();
+            for (Item item : BuiltInRegistries.ITEM) {
+                var id = BuiltInRegistries.ITEM.getKey(item);
+                if (id.getNamespace().equals("minecraft")) {
+                    map.put(id.getPath(), item);
+                }
+            }
+            vanillaItems = map;
+        }
+        return vanillaItems;
+    }
+
+    private List<Wares> buildWares() {
+        Map<String, Item> all = vanillaItems();
+
+        List<Item> eggs = new ArrayList<>();
+        for (String mob : PEACEFUL_MOBS) {
+            Item egg = all.get(mob + "_spawn_egg");
+            if (egg != null) {
+                eggs.add(egg);
+            }
+        }
+        List<Item> saplings = new ArrayList<>();
+        for (Map.Entry<String, Item> e : all.entrySet()) {
+            if (e.getKey().endsWith("_sapling") || e.getKey().equals("mangrove_propagule")) {
+                saplings.add(e.getValue());
+            }
+        }
+        List<Item> flowers = new ArrayList<>();
+        for (String name : FLOWERS) {
+            Item flower = all.get(name);
+            if (flower != null) {
+                flowers.add(flower);
+            }
+        }
+
+        List<Wares> result = new ArrayList<>();
+
+        // бесполезные предметы "для баланса": каждый есть в продаже с шансом JUNK_CHANCE
+        List<Wares> junk = new ArrayList<>();
+        junk.add(new Wares(new ItemStack(Items.CHARCOAL), PRICE_JUNK));
+        junk.add(new Wares(new ItemStack(Items.LILY_PAD), PRICE_JUNK));
+        junk.add(new Wares(new ItemStack(Items.POISONOUS_POTATO), PRICE_JUNK));
+        List<ServerPlayer> online = server.getPlayerList().getPlayers();
+        if (!online.isEmpty()) {
+            ServerPlayer owner = online.get(random.nextInt(online.size()));
+            ItemStack head = new ItemStack(Items.PLAYER_HEAD);
+            head.set(DataComponents.PROFILE, ResolvableProfile.createResolved(owner.getGameProfile()));
+            junk.add(new Wares(head, PRICE_HEAD));
+        }
+        for (Wares w : junk) {
+            if (result.size() < TRADER_SLOTS && random.nextDouble() < JUNK_CHANCE) {
+                result.add(w);
+            }
+        }
+
+        // остальные слоты - яйца, саженцы и цветы, по одному экземпляру каждого
+        List<List<Item>> pools = new ArrayList<>();
+        List<Integer> prices = new ArrayList<>();
+        if (!eggs.isEmpty()) {
+            pools.add(eggs);
+            prices.add(PRICE_EGG);
+        }
+        if (!saplings.isEmpty()) {
+            pools.add(saplings);
+            prices.add(PRICE_SAPLING);
+        }
+        if (!flowers.isEmpty()) {
+            pools.add(flowers);
+            prices.add(PRICE_FLOWER);
+        }
+        Set<Item> used = new HashSet<>();
+        int guard = 0;
+        while (!pools.isEmpty() && result.size() < TRADER_SLOTS && guard++ < 300) {
+            int category = random.nextInt(pools.size());
+            List<Item> pool = pools.get(category);
+            Item item = pool.get(random.nextInt(pool.size()));
+            if (used.add(item)) {
+                result.add(new Wares(new ItemStack(item), prices.get(category)));
+            }
+        }
+
+        Collections.shuffle(result, random);
+        return result;
+    }
+
+    /** Возвращает true, если торговец появился. */
+    private boolean spawnTrader() {
+        ServerLevel level = server.overworld();
+        List<ServerPlayer> candidates = new ArrayList<>();
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            if (p.level().dimension().equals(Level.OVERWORLD) && p.isAlive() && !p.isSpectator()) {
+                candidates.add(p);
+            }
+        }
+        Collections.shuffle(candidates, random);
+
+        for (ServerPlayer p : candidates) {
+            BlockPos spot = null;
+            for (int attempt = 0; attempt < 10 && spot == null; attempt++) {
+                double angle = random.nextDouble() * Math.PI * 2;
+                double dist = 8 + random.nextDouble() * 6;
+                spot = findStandable(level,
+                        (int) Math.floor(p.getX() + Math.cos(angle) * dist),
+                        p.getBlockY() + 2,
+                        (int) Math.floor(p.getZ() + Math.sin(angle) * dist), 0.0);
+            }
+            if (spot == null) {
+                continue;
+            }
+
+            var wanderer = EntityTypes.WANDERING_TRADER.spawn(level, spot, EntitySpawnReason.EVENT);
+            if (wanderer == null) {
+                continue;
+            }
+            wanderer.setCustomName(Component.literal("Таёжный Торговец").withStyle(ChatFormatting.AQUA));
+            wanderer.setCustomNameVisible(true);
+
+            // свои товары вместо ванильных: 5 слотов, каждый можно купить один раз
+            MerchantOffers offers = wanderer.getOffers();
+            offers.clear();
+            for (Wares w : buildWares()) {
+                offers.add(new MerchantOffer(new ItemCost(Items.EMERALD, w.price()), w.stack(), 1, 0, 0.0f));
+            }
+
+            // вместо лам - один земной дружелюбный моб на привязи
+            BlockPos petSpot = findStandable(level, spot.getX() + random.nextInt(5) - 2, spot.getY() + 2,
+                    spot.getZ() + random.nextInt(5) - 2, 0.0);
+            if (petSpot == null) {
+                petSpot = spot;
+            }
+            Mob pet = switch (random.nextInt(4)) {
+                case 0 -> EntityTypes.SHEEP.spawn(level, petSpot, EntitySpawnReason.EVENT);
+                case 1 -> EntityTypes.COW.spawn(level, petSpot, EntitySpawnReason.EVENT);
+                case 2 -> EntityTypes.PIG.spawn(level, petSpot, EntitySpawnReason.EVENT);
+                default -> EntityTypes.HORSE.spawn(level, petSpot, EntitySpawnReason.EVENT);
+            };
+            if (pet != null) {
+                pet.setPersistenceRequired();
+                pet.setLeashedTo(wanderer, true);
+            }
+
+            trader = wanderer;
+            level.sendParticles(ParticleTypes.POOF, spot.getX() + 0.5, spot.getY() + 1.0, spot.getZ() + 0.5,
+                    15, 0.4, 0.6, 0.4, 0.03);
+
+            Component message = Component.literal("Таёжный Торговец появился возле игрока ")
+                    .withStyle(ChatFormatting.AQUA)
+                    .append(p.getName().copy().withStyle(ChatFormatting.YELLOW))
+                    .append(Component.literal("! Он исчезнет вместе с вьюгой.").withStyle(ChatFormatting.AQUA));
+            server.getPlayerList().broadcastSystemMessage(message, false);
+            return true;
+        }
+        return false;
+    }
+
     // ============================== СНЕЖНЫЕ СКЕЛЕТЫ =========================
 
     private void spawnSkeletons() {
@@ -671,6 +919,11 @@ public class BlizzardMod implements ModInitializer {
 
     /** Ищет ровное место для моба: идём вниз от y до 6 блоков. */
     private BlockPos findStandable(ServerLevel level, int x, int y, int z) {
+        return findStandable(level, x, y, z, 20.0);
+    }
+
+    /** minPlayerDist: рядом с местом не должно быть игроков ближе этого расстояния (0 - не проверять). */
+    private BlockPos findStandable(ServerLevel level, int x, int y, int z, double minPlayerDist) {
         if (!level.hasChunk(x >> 4, z >> 4)) {
             return null;
         }
@@ -686,7 +939,8 @@ public class BlizzardMod implements ModInitializer {
                     || !level.getFluidState(feet).isEmpty()) {
                 continue;
             }
-            if (level.getNearestPlayer(feet.getX() + 0.5, feet.getY(), feet.getZ() + 0.5, 20.0, false) != null) {
+            if (minPlayerDist > 0
+                    && level.getNearestPlayer(feet.getX() + 0.5, feet.getY(), feet.getZ() + 0.5, minPlayerDist, false) != null) {
                 return null;
             }
             return feet;
